@@ -106,6 +106,33 @@ module Bootsnap
         store.transaction { store.set("a", "b") }
       end
 
+      def test_ignores_fifo
+        skip("Requires mkfifo") unless File.respond_to?(:mkfifo)
+
+        File.mkfifo(@path)
+        # Unblocks the test should opening the FIFO block.
+        unblocker = Process.spawn("sleep 5 && : > #{@path}")
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        assert_nil Store.new(@path).get("a")
+        assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 4
+      ensure
+        if unblocker
+          Process.kill(:KILL, unblocker)
+          Process.wait(unblocker)
+        end
+      end
+
+      def test_ignores_symlinks
+        store.transaction { store.set("a", "b") }
+        File.rename(@path, "#{@path}.real")
+        File.symlink("#{@path}.real", @path)
+        assert_nil Store.new(@path).get("a")
+
+        File.unlink(@path)
+        Dir.mkdir(@path)
+        assert_nil Store.new(@path).get("a")
+      end
+
       def test_ignore_read_only_filesystem
         MessagePack.expects(:dump).raises(Errno::EROFS.new("Read-only file system @ rb_sysopen"))
         store.transaction { store.set("a", 1) }
