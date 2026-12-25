@@ -747,16 +747,12 @@ bs_trusted_owner_p(const struct stat *cache_stat, int current_fd)
  *
  * Possible return values:
  *   - 0 (OK, key was loaded)
- *   - ERROR_WITH_ERRNO (-1, errno is set)
- *   - CACHE_MISS (-2)
  *   - CACHE_STALE (-3)
  */
 static int
 bs_read_key(int fd, struct bs_cache_key * key)
 {
-  ssize_t nread = read(fd, key, KEY_SIZE);
-  if (nread < 0)        return ERROR_WITH_ERRNO;
-  if (nread < KEY_SIZE) return CACHE_STALE;
+  if (read(fd, key, KEY_SIZE) != KEY_SIZE) return CACHE_STALE;
   return 0;
 }
 
@@ -802,8 +798,10 @@ open_cache_file(const char * path, struct bs_cache_key * key, int current_fd, co
   }
 
   res = bs_read_key(fd, key);
+  if (res == 0 && (uint64_t)cache_stat.st_size != KEY_SIZE + (uint64_t)key->data_size) {
+    res = CACHE_STALE;
+  }
   if (res < 0) {
-    *errno_provenance = "bs_fetch:open_cache_file:read";
     close(fd);
     return res;
   }
@@ -901,13 +899,6 @@ fetch_cached_iseq(int fd, ssize_t data_size, VALUE handler, VALUE args, VALUE * 
 {
   char * buffer = iseq_buffer_acquire(data_size);
   ssize_t nread = read(fd, buffer, data_size);
-  if (nread < 0) {
-    int err = errno;
-    iseq_buffer_release(buffer, data_size);
-    errno = err;
-    *errno_provenance = "bs_fetch:fetch_cached_iseq:read";
-    return ERROR_WITH_ERRNO;
-  }
   if (nread != data_size) {
     iseq_buffer_release(buffer, data_size);
     return CACHE_STALE;
@@ -962,11 +953,6 @@ fetch_cached_data(int fd, ssize_t data_size, VALUE handler, VALUE args, VALUE * 
 
   storage_data = rb_str_buf_new(data_size);
   nread = read(fd, RSTRING_PTR(storage_data), data_size);
-  if (nread < 0) {
-    *errno_provenance = "bs_fetch:fetch_cached_data:read";
-    ret = ERROR_WITH_ERRNO;
-    goto done;
-  }
   if (nread != data_size) {
     ret = CACHE_STALE;
     goto done;
