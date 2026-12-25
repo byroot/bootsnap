@@ -1668,6 +1668,7 @@ struct bs_archive {
   uint64_t size;
 #ifndef _WIN32
   uid_t owner;
+  bool mapped;
 #endif
   bool missing;
   /* Some entries were found fresh only after comparing their contents, so a
@@ -1698,11 +1699,14 @@ static void
 bs_archive_close(struct bs_archive *archive)
 {
   if (archive->directory) {
-#ifdef _WIN32
-    ruby_xfree(archive->directory);
-#else
-    munmap(archive->directory, archive->directory_size);
+#ifndef _WIN32
+    if (archive->mapped) {
+      munmap(archive->directory, archive->directory_size);
+    } else
 #endif
+    {
+      ruby_xfree(archive->directory);
+    }
     archive->directory = NULL;
     archive->directory_size = 0;
   }
@@ -1842,6 +1846,21 @@ bs_archive_header_valid_p(const struct bs_archive_header *header, uint64_t size)
   return strings_offset <= header->entries_offset;
 }
 
+/* Lookups and reads trust the offsets of the index, so they are all checked once on map. */
+static bool
+bs_archive_index_valid_p(const struct bs_archive_header *header, const struct bs_archive_index_entry *index)
+{
+  uint64_t strings_offset = sizeof(struct bs_archive_header) + (uint64_t)header->count * sizeof(struct bs_archive_index_entry);
+  uint64_t strings_size = header->entries_offset - strings_offset;
+  for (uint32_t i = 0; i < header->count; i++) {
+    const struct bs_archive_index_entry *entry = &index[i];
+    if (entry->path_len > strings_size || entry->path_offset > strings_size - entry->path_len) return false;
+    if (entry->entry_offset < header->entries_offset || entry->entry_offset > header->size) return false;
+    if (entry->entry_size < KEY_SIZE || entry->entry_size > header->size - entry->entry_offset) return false;
+  }
+  return true;
+}
+
 static const struct bs_archive_header *
 bs_archive_header(const struct bs_archive *archive)
 {
@@ -1890,21 +1909,31 @@ bs_archive_map(VALUE self, struct bs_archive *archive)
     return bs_archive_reset(self, archive, true);
   }
 
-#ifdef _WIN32
-  char *directory = ruby_xmalloc(header.entries_offset);
-  if (!bs_archive_pread(archive->fd, directory, header.entries_offset, 0)) {
-    ruby_xfree(directory);
-    return bs_archive_reset(self, archive, true);
-  }
-#else
-  void *directory = mmap(NULL, header.entries_offset, PROT_READ, MAP_SHARED, archive->fd, 0);
-  if (directory == MAP_FAILED) return bs_archive_reset(self, archive, true);
+  char *directory = NULL;
+#ifndef _WIN32
   archive->owner = statbuf.st_uid;
+  /* A mapping reflects later writes to the file, so only files that no one else can
+   * modify after the index is validated are mapped. Others are copied. */
+  archive->mapped = (statbuf.st_uid == bs_geteuid() || statbuf.st_uid == 0) && !(statbuf.st_mode & (S_IWGRP | S_IWOTH));
+  if (archive->mapped) {
+    directory = mmap(NULL, header.entries_offset, PROT_READ, MAP_SHARED, archive->fd, 0);
+    if (directory == MAP_FAILED) return bs_archive_reset(self, archive, true);
+  }
 #endif
+  if (!directory) {
+    directory = ruby_xmalloc(header.entries_offset);
+    if (!bs_archive_pread(archive->fd, directory, header.entries_offset, 0)) {
+      ruby_xfree(directory);
+      return bs_archive_reset(self, archive, true);
+    }
+  }
 
   archive->directory = directory;
   archive->directory_size = header.entries_offset;
   archive->size = header.size;
+  if (!bs_archive_index_valid_p(&header, bs_archive_index(archive))) {
+    return bs_archive_reset(self, archive, true);
+  }
   return true;
 }
 

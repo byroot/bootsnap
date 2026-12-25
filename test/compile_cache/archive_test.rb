@@ -12,6 +12,7 @@ class CompileCacheArchiveTest < Minitest::Test
   Archives = Bootsnap::CompileCache::Archives
   YAMLCache = Bootsnap::CompileCache::YAML
   Native = Bootsnap::CompileCache::Native
+  KEY_SIZE = 32
 
   def setup
     super
@@ -49,6 +50,30 @@ class CompileCacheArchiveTest < Minitest::Test
     path = File.join(@tmp_dir, "archive")
     write_archive(path, {"lib/a.rb" => fake_entry("a" * 40)})
     File.binwrite(path, File.binread(path)[0..-2])
+    assert_equal({}, read_archive(path))
+  end
+
+  def test_read_rejects_out_of_bounds_index_entries
+    path = File.join(@tmp_dir, "archive")
+    write_archive(path, {"lib/a.rb" => fake_entry("a" * 40)})
+    pristine = File.binread(path)
+    size = pristine.bytesize
+
+    {
+      32 => [size].pack("Q"), # entry_offset
+      40 => [size].pack("Q"), # entry_size
+      48 => [0x7fffffff].pack("L"), # path_offset
+      52 => [0xffffffff].pack("L"), # path_len
+    }.each do |offset, value|
+      corrupted = pristine.dup
+      corrupted[offset, value.bytesize] = value
+      File.binwrite(path, corrupted)
+      assert_equal({}, read_archive(path), "corrupted field at #{offset}")
+    end
+
+    corrupted = pristine.dup
+    corrupted[40, 8] = [KEY_SIZE - 1].pack("Q")
+    File.binwrite(path, corrupted)
     assert_equal({}, read_archive(path))
   end
 
