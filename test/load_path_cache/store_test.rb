@@ -99,6 +99,14 @@ module Bootsnap
         store.transaction { store.set("a", 1) }
       end
 
+      def test_gives_up_after_repeated_collisions
+        collision = Errno::EEXIST.new("File exists @ rb_sysopen")
+        Bootsnap::Serializer.expects(:dump).times(Store::MAX_WRITE_ATTEMPTS).raises(collision)
+        File.expects(:rename).never
+
+        store.transaction { store.set("a", 1) }
+      end
+
       def test_with_broken_symlink
         FileUtils.ln_s(@path, "#{@dir}/store_broken")
         store = Store.new("#{@dir}/store_broken/store")

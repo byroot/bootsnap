@@ -13,6 +13,8 @@ module Bootsnap
         File.const_defined?(name) ? flags | File.const_get(name) : flags
       end
 
+      MAX_WRITE_ATTEMPTS = 5
+
       NestedTransactionError = Class.new(StandardError)
       SetOutsideTransactionNotAllowed = Class.new(StandardError)
 
@@ -101,6 +103,7 @@ module Bootsnap
       end
 
       def dump_data
+        attempts = (attempts || 0) + 1
         # Change contents atomically so other processes can't get invalid
         # caches if they read at an inopportune time.
         tmp = "#{@store_path}.#{Process.pid}.#{(rand * 100_000).to_i}.tmp"
@@ -113,7 +116,7 @@ module Bootsnap
         end
         File.rename(tmp, @store_path)
       rescue Errno::EEXIST
-        retry
+        retry if attempts < MAX_WRITE_ATTEMPTS
       rescue SystemCallError
       end
 
