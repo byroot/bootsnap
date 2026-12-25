@@ -159,15 +159,15 @@ enum cache_status {
   hit,
   stale,
 };
-static void bs_cache_path(VALUE cachedir_v, VALUE namespace_v, VALUE key_v, char (* cache_path)[MAX_CACHEPATH_SIZE]);
+static uint64_t bs_cache_path(VALUE cachedir_v, VALUE namespace_v, VALUE key_v, char (* cache_path)[MAX_CACHEPATH_SIZE]);
 static int bs_read_key(int fd, struct bs_cache_key *key);
 static enum cache_status cache_key_equal_fast_path(struct bs_cache_key *k1, struct bs_cache_key *k2);
 static int cache_key_equal_slow_path(struct bs_cache_key *current_key, struct bs_cache_key *cached_key, const VALUE input_data);
-static int update_cache_key(struct bs_cache_key *current_key, struct bs_cache_key *old_key, int cache_fd, const char **errno_provenance);
+static int update_cache_key(struct bs_cache_key *current_key, struct bs_cache_key *old_key, int cache_fd, uint64_t cache_path_hash, const char **errno_provenance);
 
 static void bs_cache_key_digest(struct bs_cache_key *key, const VALUE input_data);
-static VALUE bs_fetch(char *path, VALUE path_v, char *cache_path, VALUE handler, VALUE args, bool direct_iseq);
-static VALUE bs_precompile(char *path, VALUE path_v, char *cache_path, VALUE handler);
+static VALUE bs_fetch(char *path, VALUE path_v, char *cache_path, uint64_t cache_path_hash, VALUE handler, VALUE args, bool direct_iseq);
+static VALUE bs_precompile(char *path, VALUE path_v, char *cache_path, uint64_t cache_path_hash, VALUE handler);
 static int stat_current_file(const char *path, struct bs_cache_key *key, struct stat *statbuf, const char **errno_provenance);
 static int open_current_file(const char *path, struct bs_cache_key *key, struct stat *statbuf, const char **errno_provenance);
 static int fetch_cached_data(int fd, ssize_t data_size, VALUE handler, VALUE args, VALUE *output_data, int *exception_tag, const char **errno_provenance, bool direct_iseq);
@@ -475,14 +475,14 @@ get_ruby_version_digest(void)
 /*
  * Given a cache root directory and the *normalized* path to a file being cached,
  * generate a path under the cache directory at which the cached artifact will
- * be stored.
+ * be stored. Returns the hash the path was derived from.
  *
  * The path will look something like: <cachedir>/12/34567890abcdef
  *
  * `key_v` must already have been through FilePathValue(): the conversion has
  * to happen in the frame that owns the variable.
  */
-static void
+static uint64_t
 bs_cache_path(VALUE cachedir_v, VALUE namespace_v, VALUE key_v, char (* cache_path)[MAX_CACHEPATH_SIZE])
 {
   Check_Type(cachedir_v, T_STRING);
@@ -506,6 +506,19 @@ bs_cache_path(VALUE cachedir_v, VALUE namespace_v, VALUE key_v, char (* cache_pa
   uint64_t remainder = hash & 0x00ffffffffffffff;
 
   sprintf(*cache_path, "%s%s/%02"PRIx8"/%014"PRIx64, cachedir, namespace, first_byte, remainder);
+  return hash;
+}
+
+/*
+ * Nothing else ties an entry to its source file, so a trusted entry renamed over the
+ * entry of another file with the same size and mtime would be a hit. Mixing the hash
+ * its path was derived from into the key makes it a miss. Archives index by path.
+ */
+static struct bs_cache_key
+bs_bind_cache_key(struct bs_cache_key key, uint64_t cache_path_hash)
+{
+  key.ruby_version_digest ^= cache_path_hash;
+  return key;
 }
 
 /*
@@ -561,11 +574,12 @@ resumable_write(int fd, const void *buf, size_t count)
   return total_written;
 }
 
-static int update_cache_key(struct bs_cache_key *current_key, struct bs_cache_key *old_key, int cache_fd, const char **errno_provenance)
+static int update_cache_key(struct bs_cache_key *current_key, struct bs_cache_key *old_key, int cache_fd, uint64_t cache_path_hash, const char **errno_provenance)
 {
   old_key->mtime = current_key->mtime;
   lseek(cache_fd, 0, SEEK_SET);
-  ssize_t nwrite = resumable_write(cache_fd, old_key, KEY_SIZE);
+  struct bs_cache_key bound_key = bs_bind_cache_key(*old_key, cache_path_hash);
+  ssize_t nwrite = resumable_write(cache_fd, &bound_key, KEY_SIZE);
   if (nwrite < 0) {
       *errno_provenance = "update_cache_key:write";
       return -1;
@@ -605,9 +619,9 @@ bs_rb_fetch_impl(VALUE cachedir_v, VALUE namespace_v, VALUE path_v, VALUE key_v,
   char cache_path[MAX_CACHEPATH_SIZE];
 
   /* generate cache path to cache_path */
-  bs_cache_path(cachedir_v, namespace_v, key_v, &cache_path);
+  uint64_t cache_path_hash = bs_cache_path(cachedir_v, namespace_v, key_v, &cache_path);
 
-  return bs_fetch(RSTRING_PTR(path_v), path_v, cache_path, handler, args, direct_iseq);
+  return bs_fetch(RSTRING_PTR(path_v), path_v, cache_path, cache_path_hash, handler, args, direct_iseq);
 }
 
 static VALUE
@@ -636,9 +650,9 @@ bs_rb_precompile(VALUE self, VALUE cachedir_v, VALUE namespace_v, VALUE path_v, 
 
   char cache_path[MAX_CACHEPATH_SIZE];
   /* generate cache path to cache_path */
-  bs_cache_path(cachedir_v, namespace_v, key_v, &cache_path);
+  uint64_t cache_path_hash = bs_cache_path(cachedir_v, namespace_v, key_v, &cache_path);
 
-  return bs_precompile(RSTRING_PTR(path_v), path_v, cache_path, handler);
+  return bs_precompile(RSTRING_PTR(path_v), path_v, cache_path, cache_path_hash, handler);
 }
 
 static int bs_open_noatime(const char *path, int flags) {
@@ -817,7 +831,7 @@ bs_read_key(int fd, struct bs_cache_key *key)
  *   - ERROR_WITH_ERRNO (-1, errno is set)
  */
 static int
-open_cache_file(const char *path, struct bs_cache_key *key, const struct stat *source_stat, const char **errno_provenance)
+open_cache_file(const char *path, struct bs_cache_key *key, uint64_t cache_path_hash, const struct stat *source_stat, const char **errno_provenance)
 {
   int fd, res;
 
@@ -850,6 +864,7 @@ open_cache_file(const char *path, struct bs_cache_key *key, const struct stat *s
   if (res == 0 && (uint64_t)cache_stat.st_size != KEY_SIZE + (uint64_t)key->data_size) {
     res = CACHE_STALE;
   }
+  *key = bs_bind_cache_key(*key, cache_path_hash);
   if (res < 0) {
     close(fd);
     return res;
@@ -1085,7 +1100,7 @@ bs_fchmod(int fd, const char *path, mode_t mode)
  * path.
  */
 static int
-atomic_write_cache_file(char *path, struct bs_cache_key *key, VALUE data, const char **errno_provenance)
+atomic_write_cache_file(char *path, struct bs_cache_key *key, uint64_t cache_path_hash, VALUE data, const char **errno_provenance)
 {
   char template[MAX_CACHEPATH_SIZE + 20];
   char *tmp_path;
@@ -1122,7 +1137,8 @@ atomic_write_cache_file(char *path, struct bs_cache_key *key, VALUE data, const 
   }
 
   key->data_size = (uint32_t)data_size;
-  nwrite = resumable_write(fd, key, KEY_SIZE);
+  struct bs_cache_key bound_key = bs_bind_cache_key(*key, cache_path_hash);
+  nwrite = resumable_write(fd, &bound_key, KEY_SIZE);
   if (nwrite < 0) {
     close(fd);
     *errno_provenance = "bs_fetch:atomic_write_cache_file:write";
@@ -1238,7 +1254,7 @@ bs_read_current_contents(const char *path, int *current_fd, struct bs_cache_key 
  *   - Return storage_to_output(storage_data)
  */
 static VALUE
-bs_fetch(char *path, VALUE path_v, char *cache_path, VALUE handler, VALUE args, bool direct_iseq)
+bs_fetch(char *path, VALUE path_v, char *cache_path, uint64_t cache_path_hash, VALUE handler, VALUE args, bool direct_iseq)
 {
   struct bs_cache_key cached_key, current_key;
   struct stat current_stat;
@@ -1261,7 +1277,7 @@ bs_fetch(char *path, VALUE path_v, char *cache_path, VALUE handler, VALUE args, 
   }
 
   /* Open the cache key if it exists, and read its cache key in */
-  cache_fd = open_cache_file(cache_path, &cached_key, &current_stat, &errno_provenance);
+  cache_fd = open_cache_file(cache_path, &cached_key, cache_path_hash, &current_stat, &errno_provenance);
   if (cache_fd == CACHE_MISS || cache_fd == CACHE_STALE || cache_fd == CACHE_UNTRUSTED) {
     /* This is ok: valid_cache remains false, we re-populate it. */
     VALUE event;
@@ -1301,7 +1317,7 @@ bs_fetch(char *path, VALUE path_v, char *cache_path, VALUE handler, VALUE args, 
       valid_cache = cache_key_equal_slow_path(&current_key, &cached_key, input_data);
       if (valid_cache) {
         if (!readonly) {
-          if (update_cache_key(&current_key, &cached_key, cache_fd, &errno_provenance)) {
+          if (update_cache_key(&current_key, &cached_key, cache_fd, cache_path_hash, &errno_provenance)) {
               exception_message = path_v;
               goto fail_errno;
           }
@@ -1368,7 +1384,7 @@ bs_fetch(char *path, VALUE path_v, char *cache_path, VALUE handler, VALUE args, 
    * to move along, than to interrupt the process.
    */
   bs_cache_key_digest(&current_key, input_data);
-  atomic_write_cache_file(cache_path, &current_key, storage_data, &errno_provenance);
+  atomic_write_cache_file(cache_path, &current_key, cache_path_hash, storage_data, &errno_provenance);
 
   /* Having written the cache, now convert storage_data to output_data */
   exception_tag = bs_storage_to_output(handler, args, storage_data, &output_data);
@@ -1428,7 +1444,7 @@ invalid_type_storage_data:
 }
 
 static VALUE
-bs_precompile(char *path, VALUE path_v, char *cache_path, VALUE handler)
+bs_precompile(char *path, VALUE path_v, char *cache_path, uint64_t cache_path_hash, VALUE handler)
 {
   if (readonly) {
     return Qfalse;
@@ -1448,7 +1464,7 @@ bs_precompile(char *path, VALUE path_v, char *cache_path, VALUE handler)
   if (current_fd < 0) goto fail;
 
   /* Open the cache key if it exists, and read its cache key in */
-  cache_fd = open_cache_file(cache_path, &cached_key, &current_stat, &errno_provenance);
+  cache_fd = open_cache_file(cache_path, &cached_key, cache_path_hash, &current_stat, &errno_provenance);
   if (cache_fd == CACHE_MISS || cache_fd == CACHE_STALE || cache_fd == CACHE_UNTRUSTED) {
     /* This is ok: valid_cache remains false, we re-populate it. */
   } else if (cache_fd < 0) {
@@ -1470,7 +1486,7 @@ bs_precompile(char *path, VALUE path_v, char *cache_path, VALUE handler)
       }
       valid_cache = cache_key_equal_slow_path(&current_key, &cached_key, input_data);
        if (valid_cache) {
-         if (update_cache_key(&current_key, &cached_key, cache_fd, &errno_provenance)) {
+         if (update_cache_key(&current_key, &cached_key, cache_fd, cache_path_hash, &errno_provenance)) {
              goto fail;
          }
       }
@@ -1503,7 +1519,7 @@ bs_precompile(char *path, VALUE path_v, char *cache_path, VALUE handler)
 
   /* Write the cache key and storage_data to the cache directory */
   bs_cache_key_digest(&current_key, input_data);
-  res = atomic_write_cache_file(cache_path, &current_key, storage_data, &errno_provenance);
+  res = atomic_write_cache_file(cache_path, &current_key, cache_path_hash, storage_data, &errno_provenance);
   if (res < 0) goto fail;
 
   goto succeed;

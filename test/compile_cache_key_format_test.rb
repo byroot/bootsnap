@@ -56,7 +56,19 @@ class CompileCacheKeyFormatTest < Minitest::Test
     hash = Help.fnv1a_64(Bootsnap::RUBY_CACHE_KEY)
     hash = Help.fnv1a_64_iter(hash, [10].pack("L"))
     hash = Help.fnv1a_64_iter(hash, RubyVM::InstructionSequence.compile_option.inspect)
+    hash ^= Help.fnv1a_64(FILE)
     assert_equal([hash].pack("Q"), key[R[:ruby_version_digest]])
+  end
+
+  def test_entry_moved_to_another_path_is_a_miss
+    a = Help.set_file("a.rb", "foo = 1", 100)
+    b = Help.set_file("b.rb", "bar = 2", 100)
+    cache_dir = File.join(@tmp_dir, "compile_cache")
+    [a, b].each { |path| Bootsnap::CompileCache::Native.fetch(cache_dir, nil, path, path, TestHandler, nil) }
+
+    File.rename(Help.cache_path(cache_dir, b), Help.cache_path(cache_dir, a))
+    actual = Bootsnap::CompileCache::Native.fetch(cache_dir, nil, a, a, TestHandler, nil)
+    assert_equal("NEATO #{a.upcase}", actual)
   end
 
   def test_key_size
