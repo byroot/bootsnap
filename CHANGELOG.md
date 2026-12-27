@@ -1,5 +1,10 @@
 # Unreleased
 
+* Harden cache reads against corrupted or hostile cache files, which are now treated as cache misses: cache files are
+  opened without following symlinks or blocking, anything other than a regular file is ignored, and read errors no
+  longer raise.
+* Compile cache entries are now bound to their source path, so an entry moved to another path is a miss.
+
 # 1.27.1
 
 * Ignore cache entries not owned by the current user, root, or the source file owner, as anyone able to write
